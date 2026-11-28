@@ -1,4 +1,4 @@
--- Velocity Quest Tracker: hides the Blizzard quest tracker while we are enabled.
+﻿-- Velocity Quest Tracker: hides the Blizzard quest tracker while we are enabled.
 -- KondoBags sink pattern: the stock frame is re-parented into a hidden frame, so its events keep
 -- firing and nothing it owns breaks; nothing is unregistered or replaced. Disable re-parents it back.
 -- Fallback (if the sink misbehaves on a client, PLAN "Stock tracker"): Hide() + HookScript("OnShow").
@@ -24,44 +24,69 @@ local function StockFrames()
   return list
 end
 
--- Edit Mode (and some layout code) re-parents the stock tracker back to UIParent when a layout is
--- applied. Hook SetParent so a foreign re-parent while we are enabled is undone next frame, and
--- re-swallow when Edit Mode exits.
+-- Desired state while swallowed: parented to the sink, hidden, alpha 0, mouse off. Blizzard pulls the
+-- tracker out of the sink on Edit Mode layout refreshes (ApplySystemAnchor -> AddManagedFrame /
+-- BreakFromFrameManager, reached from EDIT_MODE_LAYOUTS_UPDATED and PLAYER_SPECIALIZATION_CHANGED,
+-- which can fire on a level-up mid-combat), and AnimInManagedFrames resets alpha to 1 after Alt-Z /
+-- cinematics. None of these frames are protected, so re-asserting is legal in combat too; alpha 0 is
+-- the belt-and-braces layer so that even a re-parent we have not caught yet draws nothing.
+local reasserting = false
+local function Ensure(f)
+  if not swallowed or not sink or reasserting then return end
+  reasserting = true
+  if f:GetParent() ~= sink then f:SetParent(sink) end
+  if f:IsShown() then f:Hide() end
+  if f:GetAlpha() ~= 0 then f:SetAlpha(0) end
+  if f:IsMouseEnabled() then f:EnableMouse(false) end
+  reasserting = false
+end
+
+function StockTracker.EnsureAll()
+  if not swallowed then return end
+  for _, f in ipairs(StockFrames()) do Ensure(f) end
+end
+
+-- Hook every way Blizzard can undo the swallow. SetParent/Show are deferred a frame because the caller
+-- (AddManagedFrame -> UpdateFrame) continues to lay the frame out after the call; fighting it mid-call
+-- is pointless, next frame wins.
 local function HookOnce(f)
   if hooked[f] then return end
   hooked[f] = true
-  hooksecurefunc(f, "SetParent", function(self, parent)
-    if swallowed and parent ~= sink and not InCombatLockdown() then
-      C_Timer.After(0, function() if swallowed and self:GetParent() ~= sink then self:SetParent(sink) end end)
-    end
-  end)
-  f:HookScript("OnShow", function(self) if swallowed and not InCombatLockdown() then self:Hide() end end)
+  local function later(self) C_Timer.After(0, function() Ensure(self) end) end
+  hooksecurefunc(f, "SetParent", function(self, parent) if swallowed and parent ~= sink then later(self) end end)
+  hooksecurefunc(f, "Show", function(self) if swallowed then Ensure(self) end end)
+  hooksecurefunc(f, "SetAlpha", function(self, a) if swallowed and a ~= 0 then Ensure(self) end end)
+  hooksecurefunc(f, "EnableMouse", function(self, on) if swallowed and on then Ensure(self) end end)
+  f:HookScript("OnShow", function(self) if swallowed then Ensure(self); later(self) end end)
 end
+
+local saved = {}   -- frame -> { alpha, mouse } before we swallowed it
 
 function StockTracker.Swallow()
   local frames = StockFrames()
   if #frames == 0 or swallowed then return end
-  if InCombatLockdown() then NS.deferToOutOfCombat = NS.deferToOutOfCombat or {}; NS.deferToOutOfCombat.swallow = true; return end
   if not sink then
     sink = CreateFrame("Frame", "VelocityQuestTrackerStockSink", UIParent)
     sink:Hide()
   end
+  swallowed = true
   for _, f in ipairs(frames) do
     originalParent[f] = originalParent[f] or f:GetParent() or UIParent
+    saved[f] = saved[f] or { alpha = f:GetAlpha(), mouse = f:IsMouseEnabled() }
     HookOnce(f)
-    f:SetParent(sink)
-    f:Hide()
+    Ensure(f)
   end
-  swallowed = true
 end
 
 function StockTracker.Release()
   local frames = StockFrames()
   if #frames == 0 or not swallowed then return end
-  if InCombatLockdown() then NS.deferToOutOfCombat = NS.deferToOutOfCombat or {}; NS.deferToOutOfCombat.release = true; return end
   swallowed = false
   for _, f in ipairs(frames) do
     f:SetParent(originalParent[f] or UIParent)
+    local s = saved[f]
+    f:SetAlpha(s and s.alpha or 1)
+    f:EnableMouse(not s or s.mouse)
     -- the tracker is always shown; the timer frame only shows itself while a timer runs (it manages
     -- that from QUEST_TIMER_UPDATE), so re-showing it empty would draw a blank header
     if f == Client.StockTrackerFrame() then f:Show() end
@@ -72,17 +97,22 @@ function StockTracker.Apply(enabled)
   if enabled then StockTracker.Swallow() else StockTracker.Release() end
 end
 
+-- Called from the bootstrap on PLAYER_REGEN_ENABLED: nothing is deferred any more (no protected calls
+-- involved), but a combat ding is exactly when Blizzard re-parents, so re-assert once on leaving combat.
 function StockTracker.OnLeaveCombat()
-  local d = NS.deferToOutOfCombat
-  if not d then return end
-  if d.release then StockTracker.Release() elseif d.swallow then StockTracker.Swallow() end
-  NS.deferToOutOfCombat = nil
+  StockTracker.EnsureAll()
 end
 
+-- Reports the ACTUAL state of each frame, not just our flag, so a bug report can show the mismatch.
 function StockTracker.Status()
   local frames = StockFrames()
   if #frames == 0 then return "stock tracker frame not found" end
-  local names = {}
-  for _, f in ipairs(frames) do names[#names + 1] = f:GetName() or "?" end
-  return swallowed and ("stock frames swallowed (" .. table.concat(names, ", ") .. ")") or "stock tracker visible"
+  local parts = {}
+  for _, f in ipairs(frames) do
+    local ok = f:GetParent() == sink and not f:IsShown() and f:GetAlpha() == 0
+    parts[#parts + 1] = string.format("%s[%s parent=%s shown=%s alpha=%.1f]", f:GetName() or "?",
+      swallowed and (ok and "ok" or "LEAKED") or "released",
+      f:GetParent() and f:GetParent():GetName() or "?", tostring(f:IsShown()), f:GetAlpha())
+  end
+  return (swallowed and "stock frames swallowed " or "stock tracker visible ") .. table.concat(parts, ", ")
 end
