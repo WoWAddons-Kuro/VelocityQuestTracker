@@ -24,11 +24,13 @@ local order = {}                    -- questID -> insertion rank
 local nextRank = 1
 local knownQuestIDs = {}            -- questID -> true  (quests seen in a previous snapshot)
 local wasComplete = {}              -- questID -> bool  (isComplete at the last build; detects becoming complete)
-local graceStartAt = {}             -- questID -> GetTime() it was accepted or became complete this session (out-of-zone grace; not persisted)
+local graceStartAt = {}             -- questID -> GetTime() it was accepted or became complete (out-of-zone grace; persisted, refreshed at login)
 local turninArrivedAt = {}          -- questID -> GetTime() when it dropped from its card onto the turn-in LINE (flash)
 local lastCategory = {}             -- questID -> category at the last build (detects the card -> line transition)
-local wasWatched = {}               -- questID -> bool  (stock tracked flag at the last build; a new watch = Touch)
+local wasWatched = {}               -- questID -> bool  (stock tracked flag at the last build; a new watch = Touch; persisted so login is not "all newly tracked")
 local primed = false                -- first snapshot taken (so a login full-log is not "all new")
+local restored = true               -- false between LoadState and the first build: that build re-creates the logout cards (see DiffCounts)
+local restoredCard = {}             -- questID -> true  (card restored at login; lets Categorise keep it a block until its window ends)
 local dirtyState = {}
 local listeners = {}                -- fn(snapshot, changes)
 local focusSet = nil                -- questID -> true | nil (inter-addon focus input)
@@ -41,7 +43,9 @@ function Model.OnChanged(fn) listeners[#listeners + 1] = fn end
 -- epoch seconds (time()) and back, so a 300 s window survives a reload with the right remainder.
 --   VQT_ModelStore = { lastActivityAt = { [questID] = epoch }, recentUnits = { [questID] = { [objIndex] = { [unit] = epoch } } },
 --                      order = { [questID] = rank }, nextRank, wasComplete = { [questID] = bool }, lastCategory = { [questID] = category },
---                      lastCounts = { [questID] = { [objIndex] = have } } }
+--                      lastCounts = { [questID] = { [objIndex] = have } }, known = { [questID] = true },
+--                      wasWatched = { [questID] = bool }, graceStartAt = { [questID] = epoch } }
+-- Login restore: the first build after LoadState re-creates exactly the cards of lastCategory (see DiffCounts).
 local function EpochOffset() return time() - GetTime() end   -- epoch = GetTime() + offset
 
 local function LoadState()
@@ -63,6 +67,9 @@ local function LoadState()
   for qid, v in pairs(store.wasComplete or {}) do wasComplete[qid] = v end
   for qid, v in pairs(store.lastCategory or {}) do lastCategory[qid] = v end
   for qid, counts in pairs(store.lastCounts or {}) do lastCounts[qid] = counts end
+  for qid, v in pairs(store.wasWatched or {}) do wasWatched[qid] = v end
+  for qid, epoch in pairs(store.graceStartAt or {}) do graceStartAt[qid] = epoch - off end
+  restored = false                 -- the next DiffCounts is the login/reload restore build
   -- Known quests restored, so the first build after reload diffs against the saved state instead of
   -- treating the whole log as new.
   primed = next(knownQuestIDs) ~= nil
@@ -71,9 +78,11 @@ end
 local function SaveState()
   if not NS.chardb then return end
   local off = EpochOffset()
-  local store = { lastActivityAt = {}, recentUnits = {}, order = order, nextRank = nextRank, wasComplete = wasComplete, lastCategory = lastCategory, lastCounts = lastCounts, known = {} }
+  local store = { lastActivityAt = {}, recentUnits = {}, order = order, nextRank = nextRank, wasComplete = wasComplete, lastCategory = lastCategory, lastCounts = lastCounts, known = {},
+                  wasWatched = wasWatched, graceStartAt = {} }
   for qid in pairs(knownQuestIDs) do store.known[qid] = true end
   for qid, t in pairs(lastActivityAt) do store.lastActivityAt[qid] = t + off end
+  for qid, t in pairs(graceStartAt) do store.graceStartAt[qid] = t + off end
   for qid, objs in pairs(recentUnits) do
     store.recentUnits[qid] = {}
     for oi, units in pairs(objs) do store.recentUnits[qid][oi] = {}; for u, t in pairs(units) do store.recentUnits[qid][oi][u] = t + off end end
@@ -122,6 +131,12 @@ end
 local function DiffCounts(quests, now)
   local changes = {}
   local seen = {}
+  -- Login / reload restore (owner 2026-12-02): the panel must come back showing EXACTLY the cards it
+  -- showed at logout, however long the logout was, with each card's clock refreshed to a full window.
+  -- Before this, wasWatched was session-only, so every tracked quest was Touched on the first build
+  -- ("the flag turned on") and a dozen lines re-expanded into cards at every login.
+  local restoring = not restored and primed
+  restored = true
   for _, q in ipairs(quests) do
     seen[q.questID] = true
     local prev = lastCounts[q.questID]
@@ -132,10 +147,25 @@ local function DiffCounts(quests, now)
     if primed and q.isComplete and not wasComplete[q.questID] then Touch(q.questID, now); graceStartAt[q.questID] = now end
     wasComplete[q.questID] = q.isComplete and true or false
     -- Tracked == active (owner, 2026-11-20): the player ticking "track" in the quest log is activity.
-    -- Any build where the flag turned on since the last one (including the first build after login,
-    -- where wasWatched is empty) is a Touch.
+    -- Any build where the flag turned on since the last one is a Touch. wasWatched is persisted, so
+    -- the first build after login compares against the real logout state: a quest tracked at logout
+    -- is NOT "newly tracked" here.
     if q.isWatched and not wasWatched[q.questID] then Touch(q.questID, now) end
     wasWatched[q.questID] = q.isWatched and true or false
+    if restoring then
+      local was = lastCategory[q.questID]
+      if was == "active" or was == "turnin_card" or was == "other_card" then
+        -- Was a card at logout: refresh its clock(s) so it holds for a full window from now, and
+        -- flag it so Categorise gives a diffuse-work quest its block back without a fresh drop.
+        Touch(q.questID, now)
+        if was == "other_card" or graceStartAt[q.questID] then graceStartAt[q.questID] = now end
+        restoredCard[q.questID] = true
+      elseif was then
+        -- Was a line at logout: stays a line. Whatever activity stamp survived the logout is dropped so
+        -- the window remainder (or the login Touch above) cannot re-expand it.
+        lastActivityAt[q.questID] = nil
+      end
+    end
     local cur = {}
     for _, o in ipairs(q.objectives) do
       cur[o.index] = o.have
@@ -284,7 +314,10 @@ local function Categorise(q, now, zone)
   -- A diffuse-work quest (see WorkZonesFor) never takes a block on the strength of being here: it is
   -- "here" in a dozen zones. Only a COUNT change (a drop landed) earns it the block, via the recent
   -- unit stamp; a reload Touch on its tracked flag, or a click, lists it nearby with its items instead.
-  if recentlyActive and inZone and (not q.diffuseWork or q.hasRecentUnits) then return "active" end
+  -- A card RESTORED at login (RestoreCard) keeps its block for the fresh window even if its unit
+  -- stamps have aged out while logged off; the flag dies with the window.
+  if not recentlyActive then restoredCard[q.questID] = nil end
+  if recentlyActive and inZone and (not q.diffuseWork or q.hasRecentUnits or restoredCard[q.questID]) then return "active" end
   if recentlyActive and inGrace then return "other_card" end
   if inZone then return "nearby" end
   return "other"
